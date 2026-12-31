@@ -1,0 +1,8 @@
+torch>=2.4
+torchvision>=0.19
+numpy
+pillow
+matplotlib
+scikit-learn
+tqdm
+PySide6-Essentials>=6.7
