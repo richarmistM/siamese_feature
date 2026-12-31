@@ -48,38 +48,15 @@ class OnlineTripletLoss(nn.Module):
         # 开根号得到欧氏距离
         euclidean_dist = torch.sqrt(distances + 1e-8)
 
-        # 2. 构建掩码 (Masks)
-        labels = labels.unsqueeze(1)
-        # 正样本掩码：类别相同，且不是自己 (对角线为0)
-        mask_pos = (labels == labels.t()).float()
-        mask_pos -= torch.eye(labels.size(0), device=labels.device)
-
-        # 负样本掩码：类别不同
-        mask_neg = (labels != labels.t()).float()
-
-        # 3. 难例挖掘 (Hard Mining)
-        # Hardest Positive: 同类中距离最远的
-        # 我们把非正样本对的距离设为 0，然后取 max
-        hardest_pos_dist = (euclidean_dist * mask_pos).max(1)[0]
-
-        # Hardest Negative: 异类中距离最近的
-        # 我们把非负样本对的距离设为无穷大，然后取 min
-        max_dist = euclidean_dist.max()
-        hardest_neg_dist = (euclidean_dist + max_dist * (1.0 - mask_neg)).min(1)[0]
-
-        # 4. 计算损失
-        # Loss = max(0, pos_dist - neg_dist + margin)
-        # 这里实际上是在每个 anchor 对应的所有三元组中，选出了 loss 最大的那个
-        triplet_loss = F.relu(hardest_pos_dist - hardest_neg_dist + self.margin)
-
-        # 计算平均损失
-        triplet_loss = triplet_loss.mean()
-
-        return triplet_loss
+        same = labels[:, None] == labels[None, :]
+        positive = same.clone().fill_diagonal_(False)
+        valid = positive.any(1) & (~same).any(1)
+        hardest_pos = euclidean_dist.masked_fill(~positive, 0).amax(1)
+        hardest_neg = euclidean_dist.masked_fill(same, torch.inf).amin(1)
+        losses = F.relu(hardest_pos - hardest_neg + self.margin)
+        return (losses * valid).sum() / valid.sum().clamp_min(1)
 
 
-# 为了兼容旧代码引用的 TripletLoss，可以保留一个空壳或者直接别名
-# 如果 main.py 里不再用 TripletLoss，这里可以不写，或者保留旧的实现
 class TripletLoss(nn.Module):
     def __init__(self, margin):
         super(TripletLoss, self).__init__()

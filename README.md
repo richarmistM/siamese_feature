@@ -1,100 +1,142 @@
-# 复杂光照条件下的特征识别与度量学习系统
+# Siamese Feature · 工业设备状态识别
 
-## 项目简介
-本项目基于深度度量学习（Deep Metric Learning），构建了一个带有在线难例挖掘的孪生/三元组网络（Siamese Triplet Network）。项目的核心目标是提取图像的高维特征，通过判断图片更接近正样本还是负样本，来解决**复杂光照条件下的状态特征识别问题**。
+用一张裁剪好的设备图片，识别仪表数字、指示灯亮暗、分合字符或刀闸状态，并查看最相似的 5 张参考图。桌面端使用 PySide6，在本机完成推理，支持批量检测、CSV 导出和误判复查。
 
-模型不仅能够对常规指示灯（如 `IndicatorLight-Bright`/`Dark`）、数字（`0`-`9`）和字符标签（`he`, `fen`, `open`, `close`, `I`, `O`）进行高精度分类，其最大的亮点在于**强大的泛化能力**。训练后的模型可以在完全不更新权重的情况下，直接提取未见过的全新类别（如刀闸开关的 `isolate_close` 和 `isolate_open`）的特征，并通过无监督聚类实现精准的状态分离。
+**[软件界面](#软件界面) · [训练结果](#训练结果) · [快速开始](#快速开始) · [训练与评估](#训练与评估) · [代码导航](#代码导航)**
 
-## 项目目录结构
-推荐的项目运行目录结构如下：
+## 软件界面
+
+![桌面端识别七段数码管上的数字 8，并显示相似度最高的五张参考图](docs/images/recognition.png)
+
+选择右上角的识别模式，然后拖入图片。界面会显示判断依据和最相似的参考图。**余弦相似度不是预测正确的概率**，尤其在刀闸模式下，最近的一张图片和模型给出的类别可能不同。
+
+| 模式 | 参考图库 | 如何判断 |
+| --- | ---: | --- |
+| 仪表与字符 | 18 类，每类 111 张 | 取余弦相似度最高的一张参考图的标签 |
+| 刀闸状态 | 合闸 100 张，分闸 124 张 | 分别计算两组参考图的平均特征，选择平方欧氏距离较小的一组 |
+
+| 批量检测 | 特征空间 |
+| --- | --- |
+| [![批量检测及 CSV 导出界面](docs/images/batch.png)](docs/images/batch.png) | [![参考图库的二维 PCA 投影](docs/images/features.png)](docs/images/features.png) |
+| 选择多张图片或一个文件夹，双击记录复查，导出 CSV。文件夹只读取当前层。 | 将 128 维特征用 PCA 投影到二维，按类别高亮参考图。推理仍使用完整的 128 维特征。 |
+
+**误判分析**按错误方向筛选刀闸样本，保留历史标注与原预测，可用当前模型重新判断。**模型管理**支持加载最佳权重、最后一轮权重，或选择本项目兼容的本地权重。
+
+> 单图和批量界面使用程序绘制的数字及 50 张合成参考图演示。特征空间展示本地参考图库的投影。下方评估来自实际训练和测试日志，与合成演示分开计算。
+
+## 训练结果
+
+本次实验共使用 **167,776 张图片**。其中 124,384 张用于训练，31,116 张用于验证，另留出 12,276 张刀闸图片评估未参与训练的类别。训练使用 RTX 3060 Ti，50 轮耗时约 2 小时。
+
+![50 轮验证集最近邻准确率及训练、验证三元组损失变化，第 38 轮验证准确率最高](docs/images/training.png)
+
+### 仪表与字符 · 18 类验证
+
+每轮使用固定的 1,998 张无随机增强的训练参考图，对同一验证集做 1-NN 检索。按验证准确率选择最佳模型。
+
+| 轮次 | 训练损失 | 验证损失 | 验证准确率 |
+| --- | ---: | ---: | ---: |
+| 1 | 0.6369 | 0.1898 | 98.52% |
+| **38 · 最佳** | **0.0044** | **0.0259** | **99.72%** |
+| 50 | 0.0027 | 0.0276 | 99.69% |
+
+第 38 轮模型正确识别了 31,029 张验证图，误判 87 张。其中数字 8 误判 22 张。第 50 轮训练损失更低，但验证准确率没有继续提高，因此桌面端默认加载第 38 轮权重。
+
+### 刀闸 · 留出类别测试
+
+训练期间不使用刀闸样本。固定第 38 轮模型后，用 **224 张带标注的刀闸参考图**建立两个类别中心，剩余 **12,052 张**用于测试。整个过程没有更新模型参数。
+
+| 实际状态 | 预测合闸 | 预测分闸 | 召回率 |
+| --- | ---: | ---: | ---: |
+| 合闸 | 8,152 | 149 | 98.21% |
+| 分闸 | 290 | 3,461 | 92.27% |
+
+共判对 11,613 张，**准确率为 96.36%**。分闸误判为合闸的比例为 7.73%，高于反方向的 1.79%。复查时可优先查看这 290 张分闸误判图。
+
+**适用范围**　普通目录按文件名对原图及可识别的增强副本分组。该规则不能排除所有近似场景，以上结果不代表跨设备、跨现场表现。软件需要已裁剪的目标图，不自动定位整幅现场图中的目标，也没有未知类别拒识能力。设备状态需要人工核验。
+
+## 快速开始
+
+**仓库不提供训练数据集、模型权重或特征缓存。** 仅运行单元测试不需要这些文件。运行桌面端需要本地数据和兼容权重，也可以按下一节自行训练。
+
+### 1. 创建 Conda 环境
+
+在项目根目录执行。环境文件对应 Windows、Python 3.13 和 CUDA 12.8 版 PyTorch。
+
+```powershell
+conda env create -f environment.yml
+conda activate siamese_feature
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+python -m unittest test_training
+```
+
+### 2. 准备本地文件
 
 ```text
-project_root/
-├── datasets/                   # 原始数据集存放目录 (各类别按文件夹存放)
-├── saved_models/               # 训练好的模型权重保存目录
-├── strict_island_results/      # auto_clustering.py 生成的清洗与划分后的中间数据集
-├── auto_clustering.py          # 基于 DBSCAN 的无监督数据清洗与验证集划分
-├── datasets.py                 # 数据加载器与平衡批次采样器 (BalancedBatchSampler)
-├── evaluator.py                # 类别对测试与错误样本 (Bad Case) 挖掘
-├── find_similar_images.py      # Top-K 相似图片检索工具
-├── hash.py                     # 基于 MD5 的数据集严格去重工具
-├── losses.py                   # 在线三元组损失函数 (Online Triplet Loss)
-├── main.py                     # 训练与测试的主入口脚本
-├── metrics.py                  # 准确率与三元组损失评估指标
-├── networks.py                 # 基于 ResNet18 的特征提取骨干网络
-├── test_isolate_clustering.py  # 未见类别 (刀闸) 的无监督聚类泛化测试
-├── test_text_clustering.py     # 文本特征 (open/close) 的聚类测试
-├── trainer.py                  # 包含 KNN 真实验证的训练循环核心逻辑
-└── utils.py                    # 距离矩阵计算与样本挖掘工具
+siamese_feature/
+├── desktop.py
+├── 孪生网络训练样本.zip
+└── saved_models/
+    └── full50/
+        ├── model.best.pth
+        ├── model.pth                                # 可选，最后一轮
+        ├── error_log_isolate_close_vs_isolate_open.txt  # 可选，误判复查
+        └── report.html                              # 可选，本地训练报告
 ```
 
-# 环境安装与部署
+ZIP 内按类别分目录，例如 `孪生网络训练样本/8/example.jpg`。桌面端默认使用下列原始目录名，要求每类有足够的参考图和查询图。
 
-## 安装依赖包
-```bash
-pip install -r requirements.txt
-```
-> **注**：若需使用 GPU 加速，建议根据你的 CUDA 版本前往 PyTorch 官网获取对应的 `torch` 和 `torchvision` 安装命令。
+| 图片内容 | 类别目录 |
+| --- | --- |
+| 数字与符号 | `0` 至 `9`、`-`、`k` |
+| I / O 标识 | `10-close`、`10-open` |
+| 合 / 分字符 | `char-fenhe-close`、`char-fenhe-open` |
+| 亮灯 / 暗灯 | `IndicatorLight-Bright`、`IndicatorLight-Dark` |
+| 合闸 / 分闸 | `isolate-close`、`isolate-open` |
 
----
+### 3. 打开桌面端
 
-# 运行流水线与命令
-
-项目的完整运行分为四个阶段：**数据清洗**、**岛屿聚类划分**、**模型训练**、**泛化测试**。
-
-## 阶段 1：数据去重 (Data Cleaning)
-清理 `datasets/` 目录下的完全重复的图片，防止数据泄露影响评估真实性。
-```bash
-python hash.py
+```powershell
+python desktop.py
 ```
 
-## 阶段 2：数据特征岛屿化与划分 (Data Clustering & Splitting)
-使用预训练模型提取特征，并通过 t-SNE 和 DBSCAN 将外观差异巨大的同类图片划分为不同的“岛屿”，实现极具挑战性的训练/验证集分离。
+首次加载时会提取参考特征并写入 `saved_models/desktop_cache/`。切换模型后自动匹配对应缓存。桌面端默认读取根目录指定名称的 ZIP，路径常量见 [feature_engine.py](feature_engine.py)。
 
-1. 在 `auto_clustering.py` 中修改 `SOURCE_DIR` 指向目标类别。
-2. 运行脚本并根据终端提示交互式选择验证集岛屿：
-```bash
-python auto_clustering.py
+## 训练与评估
+
+ResNet18 将 224 × 224 的 RGB 输入编码为经过 L2 归一化的 128 维向量。训练时每批默认抽取 8 类，每类 8 张。对每个有效样本，选择批内最远的同类和最近的异类计算三元组损失。优化器为 AdamW，配合余弦退火和 CUDA 混合精度。
+
+```powershell
+# 统计类别并抽样解码
+python main.py --dataset-path "孪生网络训练样本.zip" --check-data
+
+# 从头训练，输出路径与桌面端一致
+python main.py --dataset-path "孪生网络训练样本.zip" --epochs 50 --batch-size 64 --workers 4 --seed 42 --lr 0.0002 --margin 1.0 --save-model saved_models/full50/model.pth
 ```
 
-## 阶段 3：模型训练 (Model Training)
-主训练脚本，默认使用 `OnlineTripletLoss` 和难例挖掘。你可以在 `main.py` 中的 `VAL_ISLAND_CONFIG` 字典里配置各类别对应的验证集岛屿 ID。
+首次训练默认下载 ImageNet 预训练权重。离线随机初始化可加 `--no-pretrained`，仅 CPU 运行可加 `--no-cuda --workers 0`。每轮结束保存最新检查点，验证准确率提高时另存 `model.best.pth`。已有训练结果时请先备份，或使用新的输出目录。
 
-```bash
-# 基础训练命令
-python main.py
+```powershell
+# 从中断处继续，epochs 表示总轮数
+python main.py --dataset-path "孪生网络训练样本.zip" --resume saved_models/full50/model.pth --epochs 50 --save-model saved_models/full50/model.pth
 
-# 自定义参数训练
-python main.py --batch-size 64 --epochs 50 --lr 0.0002 --margin 1.0 --cuda
-```
-> **提示**：训练完成后，模型权重将自动保存在 `saved_models/model_island.pth`。
-
-## 阶段 4：模型评估与泛化测试 (Evaluation & Testing)
-
-### 1. 基础成对测试与 Bad Case 导出
-利用中心点计算两类之间的准确率，并输出误判图片路径：
-```bash
-python main.py --test-only
+# 在报告目录运行，使误判清单直接写入桌面端读取的位置
+Push-Location saved_models/full50
+python ../../main.py --dataset-path "../../孪生网络训练样本.zip" --test-only --save-model model.best.pth
+Pop-Location
 ```
 
-### 2. 刀闸状态无监督聚类泛化测试（核心亮点）
-在不提供任何标签的情况下，测试模型对未参与训练的刀闸开闭状态（`isolate_open` vs `isolate_close`）的特征区分能力：
-```bash
-python test_isolate_clustering.py
-```
+默认按原图组划出约 20% 用于验证，随机种子为 42。若存在同名原图，末尾带下划线和 1 至 3 位数字的副本会与其归为一组。训练入口还支持解压目录和 `Island_编号` 目录，后者依据 `main.py` 中的 `VAL_ISLAND_CONFIG` 划分。独立的 `close/open` 文本类别对在本次数据中不存在，因此评估时跳过。
 
-### 3. 文本字符聚类测试
-测试模型对相似文本标签（如 `open` vs `close`）的字形特征提取能力：
-```bash
-python test_text_clustering.py
-```
+## 代码导航
 
-### 4. 图像特征检索 (Image Retrieval)
-给定一张查询图片，在指定的图库类别中寻找最相似的 Top-10 图片并可视化：
+| 文件 | 用途 |
+| --- | --- |
+| [desktop.py](desktop.py) · [feature_engine.py](feature_engine.py) | PySide6 界面、参考图库、相似检索与推理缓存 |
+| [main.py](main.py) · [trainer.py](trainer.py) | 命令行入口、训练循环、验证与断点恢复 |
+| [datasets.py](datasets.py) | ZIP 和目录索引、同源分组、平衡批次采样 |
+| [networks.py](networks.py) · [losses.py](losses.py) | 特征提取网络与在线难例挖掘 |
+| [evaluator.py](evaluator.py) | 成对类别评估与误判清单 |
+| [test_training.py](test_training.py) · [test_desktop.py](test_desktop.py) | 单元测试与依赖本次完整训练产物的桌面集成测试 |
 
-1. 打开 `find_similar_images.py`，修改 `QUERY_IMG_PATH` 为查询图片路径。
-2. 运行脚本：
-```bash
-python find_similar_images.py
-```
-![项目截图](Figure_1.png)
+[去重](hash.py)、[聚类划分](auto_clustering.py)、[刀闸聚类](test_isolate_clustering.py)、[文本聚类](test_text_clustering.py)和[独立检索](find_similar_images.py)脚本使用各自的本地路径配置，运行前需检查目录和权重。去重操作请在数据副本上执行。

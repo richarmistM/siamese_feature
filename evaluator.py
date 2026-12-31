@@ -14,7 +14,7 @@ def load_model_from_file(model_path, cuda=True):
         raise FileNotFoundError(f"模型文件未找到: {model_path}")
 
     # 1. 初始化网络骨架
-    embedding_net = EnhancedEmbeddingNet()
+    embedding_net = EnhancedEmbeddingNet(pretrained=False)
 
     if cuda:
         embedding_net = embedding_net.cuda()
@@ -115,12 +115,14 @@ def evaluate_pair(model_path, test_dataset, class_a_name, class_b_name, cuda=Tru
         return 0.0
 
     # 3. 划分 Support (参考) / Query (测试)
+    from datasets import split_groups
+
     def split_indices(indices):
-        # 策略：前 100 张做参考，剩下的做测试 (为了最大化测试集)
-        split_point = 100
-        if len(indices) < 200:
-            split_point = len(indices) // 2
-        return indices[:split_point], indices[split_point:]
+        lookup = {test_dataset.img_paths[i]: i for i in indices}
+        query, ref = split_groups(list(lookup), min(0.5, 100 / len(indices)), 42)
+        if not query or not ref:
+            raise ValueError('测试类别至少需要两个独立的原图组')
+        return [lookup[p] for p in ref], [lookup[p] for p in query]
 
     ref_a_idx, query_a_idx = split_indices(idx_a)
     ref_b_idx, query_b_idx = split_indices(idx_b)
@@ -182,7 +184,7 @@ def evaluate_pair(model_path, test_dataset, class_a_name, class_b_name, cuda=Tru
         d_b_to_b = torch.sum((emb_query_b - prototype_b) ** 2, dim=1)
 
         # 找出错误的索引 (True 表示判错了: 离 A 更近了)
-        mistakes_b_mask = d_b_to_b > d_b_to_a
+        mistakes_b_mask = d_b_to_b >= d_b_to_a
         mistakes_b_count = mistakes_b_mask.sum().item()
 
         correct += (len(emb_query_b) - mistakes_b_count)

@@ -3,3 +3,22 @@
 /model/
 /clustered_results/
 /strict_island_results/
+
+/*.zip
+/.venv/
+__pycache__/
+*.log
+error_log_*.txt
+*.pth
+
+# Local datasets, model exports and feature caches
+*.zip
+*.7z
+*.rar
+*.pt
+*.ckpt
+*.onnx
+*.safetensors
+*.npz
+*.npy
+/孪生网络训练样本/

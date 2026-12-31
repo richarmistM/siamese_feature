@@ -2,7 +2,11 @@ import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from torchvision import transforms
-from datasets import StatusDataset, BalancedBatchSampler
+from datasets import StatusDataset, BalancedBatchSampler, index_images
+from pathlib import Path
+from copy import copy
+import numpy as np
+import random
 from networks import EnhancedEmbeddingNet
 from losses import OnlineTripletLoss
 from metrics import BatchAccuracyMetric
@@ -10,10 +14,7 @@ from trainer import fit
 import argparse
 import os
 
-try:
-    from evaluator import evaluate_pair
-except ImportError:
-    evaluate_pair = None
+from evaluator import evaluate_pair
 
 
 def main():
@@ -49,24 +50,41 @@ def main():
         # 其他没写的类别，如果没有 Island 结构或没指定，默认全部进入训练集(或者你可以留空)
     }
 
-    # 默认路径修改为你的结果文件夹
-    DEFAULT_DATA_PATH = os.path.join(ROOT_DIR, 'strict_island_results')
+    root = Path(ROOT_DIR)
+    archives = list(root.glob('*.zip'))
+    default = root / 'strict_island_results'
+    if not default.is_dir():
+        default = archives[0] if len(archives) == 1 else root / 'datasets'
 
-    parser = argparse.ArgumentParser(description='状态标签检测 - Island Split Mode')
-    parser.add_argument('--dataset-path', type=str, default=DEFAULT_DATA_PATH, help='数据集路径(strict_island_results)')
+    parser = argparse.ArgumentParser(description='状态特征度量学习')
+    parser.add_argument('--dataset-path', type=Path, default=default)
+    parser.add_argument('--workers', type=int, default=2 if torch.cuda.is_available() else 0)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--val-fraction', type=float, default=0.2)
+    parser.add_argument('--no-pretrained', action='store_true')
+    parser.add_argument('--check-data', action='store_true')
     parser.add_argument('--batch-size', type=int, default=64, help='批量大小')
     parser.add_argument('--epochs', type=int, default=50, help='训练轮数')
     parser.add_argument('--lr', type=float, default=0.0002, help='学习率')
     parser.add_argument('--margin', type=float, default=1.0, help='损失函数边距')
     parser.add_argument('--model-type', type=str, choices=['siamese', 'triplet'], default='triplet', help='模型类型')
-    parser.add_argument('--cuda', action='store_true', default=torch.cuda.is_available(), help='是否使用GPU')
+    parser.add_argument('--cuda', action=argparse.BooleanOptionalAction, default=torch.cuda.is_available(), help='是否使用GPU')
     parser.add_argument('--save-model', type=str, default=os.path.join(ROOT_DIR, 'saved_models', 'model_island.pth'),
                         help='模型保存路径')
     parser.add_argument('--resume', type=str, default=None, help='继续训练的模型路径')
     parser.add_argument('--test-only', action='store_true', help='跳过训练，直接测试')
 
     args = parser.parse_args()
-    os.makedirs(os.path.dirname(args.save_model), exist_ok=True)
+    if args.batch_size < 4 or args.batch_size % 2 or not 0 <= args.val_fraction < 1:
+        parser.error('batch-size 必须是至少 4 的偶数，val-fraction 应在 [0,1) 内')
+    if args.epochs < 1 or args.workers < 0:
+        parser.error('epochs 至少为 1，workers 不能为负数')
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    index = index_images(args.dataset_path)
+    print('数据源', args.dataset_path, {k: len(v) for k, v in index.items()})
+    Path(args.save_model).parent.mkdir(parents=True, exist_ok=True)
 
     # 定义成对的测试组 (用于最后阶段的 evaluator 测试)
     TEST_PAIRS = [
@@ -94,46 +112,41 @@ def main():
     # 模式 1: 训练模式
     # ==========================================
     if not args.test_only:
-        print(f"=== 进入训练模式 (Island Split Strategy) ===")
-        print(f"验证集配置: {VAL_ISLAND_CONFIG}")
-
-        embedding_net = EnhancedEmbeddingNet()
-
-        # 1. 实例化训练集
-        # 传入配置，自动排除掉做验证的 Island
-        train_dataset = StatusDataset(args.dataset_path, transform=transform_train, mode='train',
-                                      exclude_classes=ALL_TEST_CLASSES,
-                                      val_islands_dict=VAL_ISLAND_CONFIG)
-
-        # 2. 实例化验证集
-        # 传入配置，只加载指定的 Island
-        val_dataset = StatusDataset(args.dataset_path, transform=transform_test, mode='val',
-                                    exclude_classes=ALL_TEST_CLASSES,
-                                    val_islands_dict=VAL_ISLAND_CONFIG)
-
-        # 检查是否成功加载
-        if len(train_dataset) == 0:
-            print("错误：训练集为空！请检查路径或配置。")
+        options = dict(index=index, exclude_classes=ALL_TEST_CLASSES,
+                       val_islands_dict=VAL_ISLAND_CONFIG, val_fraction=args.val_fraction,
+                       seed=args.seed)
+        train_dataset = StatusDataset(args.dataset_path, transform_train, 'train', **options)
+        val_dataset = StatusDataset(args.dataset_path, transform_test, 'val', **options)
+        labels = train_dataset.labels.numpy()
+        present = np.unique(labels)
+        if len(present) < 2:
+            parser.error('训练集至少需要两个类别')
+        if args.check_data:
+            for dataset in (train_dataset, val_dataset):
+                for label in dataset.labels.unique():
+                    dataset[int((dataset.labels == label).nonzero()[0, 0])]
+            print('各类别抽样解码成功')
             return
-        if len(val_dataset) == 0:
-            print("警告：验证集为空。这意味着所有数据都用于训练，没有未见过的测试集。")
-
-        # 3. 构建 DataLoader
-        if args.model_type == 'triplet':
-            model = embedding_net
-
-            # 使用 Balanced Sampler 保证训练稳定
-            train_batch_sampler = BalancedBatchSampler(
-                train_dataset.labels, n_classes=8, n_samples=8
-            )
-            train_loader = DataLoader(train_dataset, batch_sampler=train_batch_sampler, num_workers=4)
-            val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=True, num_workers=4)
-
-            loss_fn = OnlineTripletLoss(args.margin)
-        else:
-            # Siamese 模式 (如需使用)
-            raise NotImplementedError("建议使用 Triplet 模式以获得最佳效果")
-
+        if args.model_type != 'triplet':
+            parser.error('当前训练仅支持 triplet')
+        n_classes = max(n for n in range(2, min(8, len(present), args.batch_size // 2) + 1)
+                        if args.batch_size % n == 0)
+        sampler = BalancedBatchSampler(train_dataset.labels, n_classes, args.batch_size // n_classes)
+        loader_opts = dict(num_workers=args.workers, pin_memory=args.cuda,
+                           persistent_workers=args.workers > 0)
+        train_loader = DataLoader(train_dataset, batch_sampler=sampler, **loader_opts)
+        # Use the same unaugmented gallery and query order on every epoch.
+        gallery = copy(train_dataset)
+        gallery.transform = transform_test
+        rng = np.random.default_rng(args.seed)
+        indices = np.concatenate([rng.permutation(np.flatnonzero(labels == c))[:2000 // len(present)]
+                                  for c in present])
+        gallery_loader = DataLoader(torch.utils.data.Subset(gallery, indices),
+                                    batch_size=args.batch_size, pin_memory=args.cuda)
+        val_loader = DataLoader(val_dataset, batch_size=args.batch_size,
+                                sampler=rng.permutation(len(val_dataset)).tolist(), **loader_opts)
+        model = EnhancedEmbeddingNet(pretrained=not args.no_pretrained and not args.resume)
+        loss_fn = OnlineTripletLoss(args.margin)
         if args.cuda:
             model = model.cuda()
 
@@ -141,37 +154,36 @@ def main():
         scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
 
         start_epoch = 0
-        if args.resume and os.path.exists(args.resume):
-            print(f"正在加载检查点: {args.resume}")
-            checkpoint = torch.load(args.resume)
+        scaler_state = None
+        best = -1.
+        if args.resume:
+            checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True)
             model.load_state_dict(checkpoint['model_state_dict'])
             optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
             start_epoch = checkpoint['epoch']
+            best = checkpoint.get('best_accuracy', -1.)
+            scaler_state = checkpoint.get('scaler_state_dict')
+            schedule = checkpoint.get('scheduler_state_dict', {})
+            if schedule.get('T_max') == args.epochs:
+                scheduler.load_state_dict(schedule)
+            else:
+                for group in optimizer.param_groups:
+                    group.setdefault('initial_lr', args.lr)
+                scheduler = optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=args.epochs, eta_min=1e-6, last_epoch=start_epoch - 1)
+            del checkpoint
 
-        metrics = [BatchAccuracyMetric()]
-
-        try:
-            fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler,
-                args.epochs, args.cuda, log_interval=10, metrics=metrics, start_epoch=start_epoch)
-        except KeyboardInterrupt:
-            print("\n检测到手动停止！正在保存当前模型...")
-
-        print(f"正在保存最终模型至: {args.save_model}")
-        torch.save({
-            'epoch': args.epochs,
-            'model_state_dict': model.state_dict(),
-            'embedding_net_state_dict': embedding_net.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-        }, args.save_model)
-
-        print("训练完成。")
+        fit(train_loader, val_loader, model, loss_fn, optimizer, scheduler,
+            args.epochs, args.cuda, log_interval=10, metrics=[BatchAccuracyMetric()],
+            start_epoch=start_epoch, gallery_loader=gallery_loader,
+            save_path=Path(args.save_model), best=best, scaler_state=scaler_state)
 
     # ==========================================
     # 模式 2: 测试模式
     # ==========================================
     else:
         print(f"=== 进入测试模式 ===")
-        if evaluate_pair is None: return
+
 
         if not os.path.exists(args.save_model):
             print(f"模型文件未找到: {args.save_model}")
@@ -181,9 +193,9 @@ def main():
             current_pair_list = [class_a, class_b]
             # 测试时 mode='all' 表示加载所有 island，因为我们是拿保存好的模型来跑分
             pair_dataset = StatusDataset(args.dataset_path, transform=transform_test, mode='all',
-                                         include_only_classes=current_pair_list)
+                                         include_only_classes=current_pair_list, index=index)
 
-            if len(pair_dataset) > 0:
+            if len(pair_dataset.classes) == 2:
                 evaluate_pair(args.save_model, pair_dataset, class_a, class_b, args.cuda)
             else:
                 print(f"警告: 数据集中未找到类别 {class_a} 或 {class_b} 的图片，跳过此组。")
